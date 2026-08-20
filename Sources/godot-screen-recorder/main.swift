@@ -4,7 +4,14 @@
 //   godot-screen-recorder --list
 //   godot-screen-recorder --out ~/Desktop/take01.mov          # defaults to the "(DEBUG)" window, 60fps
 //   godot-screen-recorder --match "Godot" --out take01.mov --fps 30 --radius 9
+//   godot-screen-recorder --out take01.mov --no-crop           # keep editor chrome / letterboxing
 //   Ctrl-C to stop and finalize the file.
+//
+// By default the recording is auto-cropped to just the game's own canvas, trimming
+// any surrounding window chrome (title bar, toolbar) and letterboxing. This is
+// detected from pixel data, not hardcoded to one editor layout: after a short
+// warm-up it samples a frame and finds the rectangle of "real" content by treating
+// large uniform dark/gray regions touching the edges as chrome, not game output.
 
 import AppKit
 import AVFoundation
@@ -20,6 +27,7 @@ struct Options {
     var ring: CGFloat = 2        // dark outline width, 0 to disable
     var drawCursor = true
     var list = false
+    var autoCrop = true
 }
 
 func parseArgs() -> Options {
@@ -36,6 +44,7 @@ func parseArgs() -> Options {
         case "--radius":   o.radius = CGFloat(Double(it.next() ?? "9") ?? 9)
         case "--ring":     o.ring = CGFloat(Double(it.next() ?? "2") ?? 2)
         case "--no-cursor": o.drawCursor = false
+        case "--no-crop":   o.autoCrop = false
         default: break
         }
     }
@@ -64,6 +73,13 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var displayFrame = CGRect.zero
     private var streamConfig: SCStreamConfiguration?
     private var refreshTask: Task<Void, Never>?
+
+    /// Points-to-pixels scale factor for the display being captured.
+    private var scale: CGFloat = 2.0
+    /// Crop rectangle in pixel coordinates of the captured frame, once determined.
+    private var cropRect: CGRect?
+    private var firstFramePTS: CMTime?
+    private let cropWarmupSeconds: Double = 0.6
 
     private let sampleQueue = DispatchQueue(label: "godot-screen-recorder.samples")
 
@@ -113,7 +129,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             else { return false }
             return CGDirectDisplayID(num.uint32Value) == display.displayID
         }
-        let scale = matchingScreen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        scale = matchingScreen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         let pxW = Int((window.frame.width * scale).rounded(.down)) & ~1   // keep even
         let pxH = Int((window.frame.height * scale).rounded(.down)) & ~1
 
@@ -141,7 +157,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         config.channelCount = 2
         streamConfig = config
 
-        try setUpWriter(width: pxW, height: pxH)
+        if !opts.autoCrop {
+            cropRect = CGRect(x: 0, y: 0, width: pxW, height: pxH)
+            try setUpWriter(width: pxW, height: pxH)
+        }
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let s = SCStream(filter: filter, configuration: config, delegate: self)
@@ -247,11 +266,31 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
               let info = attachments.first,
               let raw = info[.status] as? Int,
               SCFrameStatus(rawValue: raw) == .complete,
-              let src = CMSampleBufferGetImageBuffer(sb),
-              let adaptor, let videoInput, let writer
+              let src = CMSampleBufferGetImageBuffer(sb)
         else { return }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
+
+        // Auto-crop: wait a beat for the window to settle, then sample one frame
+        // to find the game canvas before we know the output size / can start the writer.
+        if writer == nil {
+            if firstFramePTS == nil { firstFramePTS = pts }
+            if CMTimeSubtract(pts, firstFramePTS!).seconds < cropWarmupSeconds { return }
+
+            let detected = detectCropRect(in: src)
+            cropRect = detected
+            FileHandle.standardError.write(
+                "Cropped to \(Int(detected.width))x\(Int(detected.height))\n".data(using: .utf8)!)
+            do {
+                try setUpWriter(width: Int(detected.width), height: Int(detected.height))
+            } catch {
+                FileHandle.standardError.write(
+                    "Failed to start writer: \(error.localizedDescription)\n".data(using: .utf8)!)
+                exit(1)
+            }
+        }
+
+        guard let crop = cropRect, let adaptor, let videoInput, let writer else { return }
 
         if !sessionStarted {
             writer.startSession(atSourceTime: pts)
@@ -263,29 +302,119 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dstOpt) == kCVReturnSuccess,
               let dst = dstOpt else { return }
 
-        // Copy SCKit's frame into our writable buffer.
+        // Copy the cropped region of SCKit's frame into our writable buffer.
         CVPixelBufferLockBaseAddress(src, .readOnly)
         CVPixelBufferLockBaseAddress(dst, [])
-        if let sBase = CVPixelBufferGetBaseAddress(src),
-           let dBase = CVPixelBufferGetBaseAddress(dst) {
-            let sRow = CVPixelBufferGetBytesPerRow(src)
-            let dRow = CVPixelBufferGetBytesPerRow(dst)
-            let rows = min(CVPixelBufferGetHeight(src), CVPixelBufferGetHeight(dst))
-            let bytes = min(sRow, dRow)
-            if sRow == dRow {
-                memcpy(dBase, sBase, rows * sRow)
-            } else {
-                for y in 0..<rows {
-                    memcpy(dBase.advanced(by: y * dRow), sBase.advanced(by: y * sRow), bytes)
-                }
-            }
-        }
+        copyCropped(src: src, dst: dst, crop: crop)
         CVPixelBufferUnlockBaseAddress(src, .readOnly)
 
-        drawCursor(into: dst)
+        drawCursor(into: dst, crop: crop)
         CVPixelBufferUnlockBaseAddress(dst, [])
 
         adaptor.append(dst, withPresentationTime: pts)
+    }
+
+    /// Copies the `crop` sub-rectangle (in `src`'s pixel coordinates) into `dst`,
+    /// which must already be sized to `crop`'s dimensions. Both buffers must be locked.
+    private func copyCropped(src: CVPixelBuffer, dst: CVPixelBuffer, crop: CGRect) {
+        guard let sBase = CVPixelBufferGetBaseAddress(src),
+              let dBase = CVPixelBufferGetBaseAddress(dst) else { return }
+        let sRow = CVPixelBufferGetBytesPerRow(src)
+        let dRow = CVPixelBufferGetBytesPerRow(dst)
+        let srcW = CVPixelBufferGetWidth(src)
+        let srcH = CVPixelBufferGetHeight(src)
+
+        let x0 = max(0, Int(crop.origin.x))
+        let y0 = max(0, Int(crop.origin.y))
+        let w = min(Int(crop.width), srcW - x0)
+        let h = min(Int(crop.height), srcH - y0)
+        guard w > 0, h > 0 else { return }
+
+        let bytes = min(w * 4, dRow)
+        for row in 0..<h {
+            let sOffset = (y0 + row) * sRow + x0 * 4
+            let dOffset = row * dRow
+            memcpy(dBase.advanced(by: dOffset), sBase.advanced(by: sOffset), bytes)
+        }
+    }
+
+    /// Finds the game canvas within a captured frame by treating large uniform
+    /// dark/low-saturation regions touching the edges (window chrome, letterboxing)
+    /// as non-content, and everything else as the game. Falls back to the full
+    /// frame if detection doesn't find a plausible rectangle.
+    private func detectCropRect(in pb: CVPixelBuffer) -> CGRect {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+
+        let w = CVPixelBufferGetWidth(pb)
+        let h = CVPixelBufferGetHeight(pb)
+        let rowBytes = CVPixelBufferGetBytesPerRow(pb)
+        let fallback = CGRect(x: 0, y: 0, width: w, height: h)
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return fallback }
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+
+        let step = 2
+        let maxThresh = 58   // "dark" ceiling, 0-255
+        let diffThresh = 12  // max channel spread to count as "gray"
+
+        func isBorder(_ x: Int, _ y: Int) -> Bool {
+            let o = y * rowBytes + x * 4   // BGRA
+            let b = Int(ptr[o]), g = Int(ptr[o + 1]), r = Int(ptr[o + 2])
+            let mx = max(r, max(g, b)), mn = min(r, min(g, b))
+            return (mx - mn) <= diffThresh && mx <= maxThresh
+        }
+
+        var rowFrac = [Double](repeating: 1, count: h)
+        for y in 0..<h {
+            var n = 0, cnt = 0
+            var x = 0
+            while x < w { if isBorder(x, y) { n += 1 }; cnt += 1; x += step }
+            rowFrac[y] = cnt > 0 ? Double(n) / Double(cnt) : 1
+        }
+
+        let thresh = 0.6
+        let persist = 10
+        let skipEdge = 3   // ignore a few px of capture-edge artifacts
+
+        func firstRunBelow(_ frac: [Double], from: Int, to: Int, ascending: Bool) -> Int? {
+            if ascending {
+                var i = from
+                while i <= to - persist {
+                    if (i..<(i + persist)).allSatisfy({ frac[$0] < thresh }) { return i }
+                    i += 1
+                }
+            } else {
+                var i = from
+                while i >= to + persist {
+                    if ((i - persist + 1)...i).allSatisfy({ frac[$0] < thresh }) { return i }
+                    i -= 1
+                }
+            }
+            return nil
+        }
+
+        guard let top = firstRunBelow(rowFrac, from: skipEdge, to: h - 1 - skipEdge, ascending: true),
+              let bottom = firstRunBelow(rowFrac, from: h - 1 - skipEdge, to: skipEdge, ascending: false),
+              top < bottom
+        else { return fallback }
+
+        var colFrac = [Double](repeating: 1, count: w)
+        for x in 0..<w {
+            var n = 0, cnt = 0
+            var y = top
+            while y < bottom { if isBorder(x, y) { n += 1 }; cnt += 1; y += step }
+            colFrac[x] = cnt > 0 ? Double(n) / Double(cnt) : 1
+        }
+
+        guard let left = firstRunBelow(colFrac, from: skipEdge, to: w - 1 - skipEdge, ascending: true),
+              let right = firstRunBelow(colFrac, from: w - 1 - skipEdge, to: skipEdge, ascending: false),
+              left < right
+        else { return fallback }
+
+        let cw = (right - left + 1) & ~1   // keep even
+        let ch = (bottom - top + 1) & ~1
+        guard cw >= 64, ch >= 64, left + cw <= w, top + ch <= h else { return fallback }
+        return CGRect(x: left, y: top, width: cw, height: ch)
     }
 
     private func handleAudio(_ sb: CMSampleBuffer) {
@@ -295,7 +424,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // MARK: Cursor compositing
 
-    private func drawCursor(into pb: CVPixelBuffer) {
+    private func drawCursor(into pb: CVPixelBuffer, crop: CGRect) {
         guard opts.drawCursor else { return }
 
         // CGEvent location is already global, top-left origin — matches SCWindow.frame.
@@ -304,19 +433,24 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         lock.lock(); let wf = windowFrame; lock.unlock()
         guard wf.width > 0, wf.height > 0 else { return }
 
-        let relX = mouse.x - wf.minX
-        let relY = mouse.y - wf.minY
-        guard relX >= 0, relY >= 0, relX <= wf.width, relY <= wf.height else { return }
+        // sourceRect is set to exactly the window's frame, so before cropping the
+        // buffer maps 1:1 onto window-relative points at `scale`. Shift/shrink that
+        // by the crop rect (also in pixels) to get the frame the cropped buffer covers.
+        let cropOriginPts = CGPoint(x: crop.origin.x / scale, y: crop.origin.y / scale)
+        let cropSizePts = CGSize(width: crop.width / scale, height: crop.height / scale)
+        let effWF = CGRect(
+            origin: CGPoint(x: wf.minX + cropOriginPts.x, y: wf.minY + cropOriginPts.y),
+            size: cropSizePts)
+
+        let relX = mouse.x - effWF.minX
+        let relY = mouse.y - effWF.minY
+        guard relX >= 0, relY >= 0, relX <= effWF.width, relY <= effWF.height else { return }
 
         let w = CVPixelBufferGetWidth(pb)
         let h = CVPixelBufferGetHeight(pb)
 
-        // sourceRect is set to exactly the window's frame, so the buffer maps
-        // 1:1 onto window-relative points at this scale — no dependence on
-        // SCKit's contentRect/contentScale frame metadata, which is unreliable
-        // when cropping a display filter with sourceRect.
-        let sx = CGFloat(w) / wf.width
-        let sy = CGFloat(h) / wf.height
+        let sx = CGFloat(w) / effWF.width
+        let sy = CGFloat(h) / effWF.height
         let px = relX * sx
         let py = relY * sy
 
@@ -364,6 +498,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         if let w = writer, w.status == .failed {
             FileHandle.standardError.write(
                 "Write failed: \(w.error?.localizedDescription ?? "unknown")\n".data(using: .utf8)!)
+        } else if writer == nil {
+            FileHandle.standardError.write(
+                "Stopped before the crop could be determined; nothing was saved. Try recording for longer, or pass --no-crop.\n"
+                    .data(using: .utf8)!)
         } else {
             FileHandle.standardError.write("Saved \(opts.output.path)\n".data(using: .utf8)!)
         }
