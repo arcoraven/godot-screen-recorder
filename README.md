@@ -39,6 +39,6 @@ godot-screen-recorder --match "Godot" --out take01.mov --fps 30
 godot-screen-recorder --out take01.mov --no-crop
 ```
 
-Press `Ctrl-C` to stop recording and save the file.
+Press `Ctrl-C` to stop recording and save the file. A short sound plays when recording starts and again when the file is saved (or when it fails), so you get feedback without checking the terminal. If you omit `--out`, the file is saved as `recording-<timestamp>.mov` in the current directory.
 
 Auto-crop needs about half a second to sample the window and find the game canvas before it starts writing, so very short recordings (under ~1 second) may not save anything. Use `--no-crop` if that's a problem.

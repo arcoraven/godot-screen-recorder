@@ -17,11 +17,27 @@ import AppKit
 import AVFoundation
 import ScreenCaptureKit
 
+/// Fire-and-forget audible cue so you get feedback without a UI to glance at.
+func playCue(_ sound: String) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
+    p.arguments = ["/System/Library/Sounds/\(sound).aiff"]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    try? p.run()
+}
+
 // MARK: - Options
+
+func defaultOutputURL() -> URL {
+    let fmt = DateFormatter()
+    fmt.dateFormat = "yyyy-MM-dd-HHmmss"
+    return URL(fileURLWithPath: "recording-\(fmt.string(from: Date())).mov")
+}
 
 struct Options {
     var match = "(DEBUG)"
-    var output = URL(fileURLWithPath: "recording.mov")
+    var output = defaultOutputURL()
     var fps: Int32 = 60
     var radius: CGFloat = 9      // cursor radius, in points
     var ring: CGFloat = 2        // dark outline width, 0 to disable
@@ -486,6 +502,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     func stop() async {
         guard !finished else { return }
         finished = true
+        FileHandle.standardError.write("Finishing up...\n".data(using: .utf8)!)
         refreshTask?.cancel()
         try? await stream?.stopCapture()
 
@@ -498,12 +515,15 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         if let w = writer, w.status == .failed {
             FileHandle.standardError.write(
                 "Write failed: \(w.error?.localizedDescription ?? "unknown")\n".data(using: .utf8)!)
+            playCue("Basso")
         } else if writer == nil {
             FileHandle.standardError.write(
                 "Stopped before the crop could be determined; nothing was saved. Try recording for longer, or pass --no-crop.\n"
                     .data(using: .utf8)!)
+            playCue("Basso")
         } else {
             FileHandle.standardError.write("Saved \(opts.output.path)\n".data(using: .utf8)!)
+            playCue("Pop")
         }
     }
 
@@ -539,8 +559,15 @@ if options.list {
 
 let recorder = Recorder(options: options)
 
+var stopRequested = false
 let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-sigint.setEventHandler { Task { await recorder.stop(); exit(0) } }
+sigint.setEventHandler {
+    // A second Ctrl-C while finishWriting() is still draining must not race
+    // ahead and exit(0) before the first stop() call writes the moov atom.
+    guard !stopRequested else { return }
+    stopRequested = true
+    Task { await recorder.stop(); exit(0) }
+}
 sigint.resume()
 signal(SIGINT, SIG_IGN)
 
@@ -548,6 +575,7 @@ Task {
     do {
         try await recorder.start()
         FileHandle.standardError.write("Recording \u{2014} Ctrl-C to stop.\n".data(using: .utf8)!)
+        playCue("Pop")
     } catch {
         FileHandle.standardError.write("Error: \(error.localizedDescription)\n".data(using: .utf8)!)
         exit(1)
